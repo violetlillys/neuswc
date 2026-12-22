@@ -1,0 +1,974 @@
+/* swc: launch/launch.c
+ *
+ * Copyright (c) 2013, 2014, 2016 Michael Forney
+ *
+ * Based in part upon weston-launch.c from weston which is:
+ *
+ *     Copyright © 2012 Benjamin Franzke
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "devmajor.h"
+#include "protocol.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdnoreturn.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#elif defined(__FreeBSD__)
+#include <sys/param.h>
+#endif
+
+#if defined(__FreeBSD__)
+#include <sys/consio.h>
+#include <sys/kbio.h>
+#include <dev/evdev/input.h> /* needed for eviocgrab */
+#elif defined(__NetBSD__)
+#include <dev/wscons/wsdisplay_usl_io.h>
+
+#elif defined(__OpenBSD__)
+#include <dev/wscons/wsdisplay_usl_io.h>
+
+#elif defined(__linux__)
+#include <linux/input.h>
+#include <linux/kd.h>
+#include <linux/vt.h>
+
+#else
+#include <dev/wscons/wsdisplay_usl_io.h>
+#endif
+
+#ifdef ENABLE_DRM
+#include <xf86drm.h>
+#endif
+
+#define ARRAY_LENGTH(array) (sizeof(array) / sizeof(array)[0])
+
+static void
+activate(void);
+static void
+deactivate(void);
+
+static bool nflag;
+static int sigfd[2], sock[2];
+static int input_fds[128], num_input_fds;
+#ifdef ENABLE_DRM
+static int drm_fds[16], num_drm_fds;
+#endif
+static int tty_fd = -1;
+static bool tty_is_stdin;
+static pid_t compositor_pid = -1;
+static bool active;
+
+static struct {
+	bool altered;
+	int vt;
+	long kb_mode;
+	long console_mode;
+} original_vt_state;
+
+static void
+cleanup(void);
+
+static noreturn void
+usage(const char *name)
+{
+	fprintf(stderr, "usage: %s [-n] [-t tty] [--] server [args...]\n", name);
+	exit(2);
+}
+
+static noreturn void __attribute__((format(printf, 1, 2)))
+die(const char *format, ...)
+{
+	va_list args;
+
+	va_start(args, format);
+	vfprintf(stderr, format, args);
+	va_end(args);
+
+	if (format[0] && format[strlen(format) - 1] == ':') {
+		fprintf(stderr, " %s", strerror(errno));
+	}
+	fputc('\n', stderr);
+
+	cleanup();
+	exit(EXIT_FAILURE);
+}
+
+static void
+start_devices(void)
+{
+#ifdef ENABLE_DRM
+	int i;
+
+	for (i = 0; i < num_drm_fds; ++i) {
+		if (drmSetMaster(drm_fds[i]) < 0) {
+			die("failed to set DRM master");
+		}
+	}
+#endif
+}
+
+static void
+stop_devices(bool fatal, bool close_drm)
+{
+	int i;
+
+#ifdef ENABLE_DRM
+	for (i = 0; i < num_drm_fds; ++i) {
+		if (drmDropMaster(drm_fds[i]) < 0 && fatal) {
+			die("drmDropMaster:");
+		}
+		if (close_drm) {
+			close(drm_fds[i]);
+		}
+	}
+	if (close_drm) {
+		num_drm_fds = 0;
+	}
+#else
+	(void)close_drm;
+#endif
+	for (i = 0; i < num_input_fds; ++i) {
+#ifdef EVIOCREVOKE
+		if (ioctl(input_fds[i], EVIOCREVOKE, 0) < 0 && errno != ENODEV &&
+		    fatal) {
+			die("ioctl EVIOCREVOKE:");
+		}
+#else
+		/* NetBSD and OpenBSD lack EVIOCREVOKE; closing the launcher's copy
+		 * does not revoke the compositor's dup'd fd. The wscons seat must
+		 * close its own input descriptors on SWC_EVENT_DEACTIVATED. */
+#endif
+		close(input_fds[i]);
+	}
+	num_input_fds = 0;
+}
+
+static void
+cleanup(void)
+{
+#ifndef __OpenBSD__
+	struct vt_mode mode = {.mode = VT_AUTO};
+#endif
+
+	if (!original_vt_state.altered) {
+		return;
+	}
+
+	/* Stop devices before switching the VT to make sure we have released the
+	 * DRM device before the next session tries to claim it. */
+	stop_devices(false, true);
+
+	/* Cleanup VT */
+#ifndef __OpenBSD__
+	ioctl(tty_fd, VT_SETMODE, &mode);
+	ioctl(tty_fd, KDSKBMODE, original_vt_state.kb_mode);
+#endif
+#ifdef KDSETMODE
+	ioctl(tty_fd, KDSETMODE, original_vt_state.console_mode);
+#endif
+
+#ifndef __OpenBSD__
+	ioctl(tty_fd, VT_ACTIVATE, original_vt_state.vt);
+#endif
+
+	if (compositor_pid > 0) {
+		kill(compositor_pid, SIGTERM);
+	}
+}
+
+static void
+activate(void)
+{
+	struct swc_launch_event event = {.type = SWC_LAUNCH_EVENT_ACTIVATE};
+
+	start_devices();
+	struct iovec iov = {&event, sizeof(event)};
+	if (send_fd(sock[0], -1, &iov, 1) != (ssize_t)sizeof(event))
+		die("send activation:");
+	active = true;
+}
+
+static void
+deactivate(void)
+{
+	struct swc_launch_event event = {.type = SWC_LAUNCH_EVENT_DEACTIVATE};
+
+	struct iovec iov = {&event, sizeof(event)};
+	/* Device revocation must still happen if the compositor disconnected. */
+	bool sent = send_fd(sock[0], -1, &iov, 1) == (ssize_t)sizeof(event);
+	/* Keep DRM fds open across deactivate/activate so start_devices() can
+	 * re-acquire DRM master on the next VT switch back. */
+	stop_devices(true, false);
+	active = false;
+	if (!sent)
+		die("send deactivation:");
+}
+
+static void
+handle_signal(int sig)
+{
+	int saved_errno = errno;
+	write(sigfd[1], (char[]){sig}, 1);
+	errno = saved_errno;
+}
+
+/* The device classes the branches below are prepared to hand back. Checked
+ * before the device is really opened, so that nothing else is touched. */
+static bool
+device_is_allowed(dev_t rdev)
+{
+	if (device_is_input(rdev)) {
+		return true;
+	}
+#ifdef ENABLE_DRM
+	if (device_is_drm(rdev)) {
+		return true;
+	}
+#endif
+#ifdef ENABLE_FBDEV
+	if (device_is_fbdev(rdev)) {
+		return true;
+	}
+#endif
+#ifdef ENABLE_WSDISPLAY
+	if (device_is_tty(rdev)) {
+		return true;
+	}
+#endif
+	return false;
+}
+
+static bool
+handle_socket_data(int socket)
+{
+	struct swc_launch_request request;
+	struct swc_launch_event response = {0};
+	char path[PATH_MAX];
+	struct iovec request_iov[2] = {
+	    {.iov_base = &request, .iov_len = sizeof(request)},
+	    {.iov_base = path, .iov_len = sizeof(path)},
+	};
+	struct iovec response_iov[1] = {
+	    {.iov_base = &response, .iov_len = sizeof(response)},
+	};
+	int fd = -1;
+	bool retained_input = false;
+#ifdef ENABLE_DRM
+	bool retained_drm = false;
+#endif
+	struct stat st;
+	ssize_t size;
+
+	size = receive_fd(socket, &fd, request_iov, 2);
+	if (size < (ssize_t)sizeof(request)) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return false;
+	}
+	size -= sizeof(request);
+
+	response.type = SWC_LAUNCH_EVENT_RESPONSE;
+	response.serial = request.serial;
+
+	/* Requests never carry descriptors. Reject this request without tearing
+	 * down the live session. */
+	if (fd >= 0) {
+		close(fd);
+		fd = -1;
+		goto fail;
+	}
+
+	switch (request.type) {
+	case SWC_LAUNCH_REQUEST_OPEN_DEVICE:
+		if (size == 0 || path[size - 1] != '\0' ||
+		    memchr(path, '\0', (size_t)size - 1)) {
+			fprintf(stderr, "path is not NULL terminated\n");
+			goto fail;
+		}
+		if ((request.flags & (O_ACCMODE | O_NONBLOCK | O_CLOEXEC)) !=
+		    request.flags) {
+			fprintf(stderr, "invalid open flags\n");
+			goto fail;
+		}
+
+		/*
+		 * The path is chosen by the unprivileged side, and this process is
+		 * root. Opening it outright runs the device's open handler and can
+		 * block indefinitely on a FIFO or a character device that waits on
+		 * carrier, wedging the launcher so it can no longer service a VT
+		 * switch. O_PATH does neither: it names the file without opening
+		 * it, so the device class can be checked first and only then is
+		 * the real open done, on the inode already inspected rather than
+		 * on the path again.
+		 */
+#if defined(O_PATH) && defined(__linux__)
+		{
+			int probe = open(path, O_PATH | O_CLOEXEC);
+			char proc[64];
+
+			if (probe == -1) {
+				fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+				goto fail;
+			}
+			if (fstat(probe, &st) == -1) {
+				fprintf(stderr, "stat %s: %s\n", path, strerror(errno));
+				close(probe);
+				goto fail;
+			}
+			if (!S_ISCHR(st.st_mode) || !device_is_allowed(st.st_rdev)) {
+				fprintf(stderr,
+				        "requested fd is not a video or input device\n");
+				close(probe);
+				goto fail;
+			}
+			snprintf(proc, sizeof(proc), "/proc/self/fd/%d", probe);
+			fd = open(proc, request.flags | O_CLOEXEC | O_NONBLOCK);
+			close(probe);
+			if (fd == -1) {
+				fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+				goto fail;
+			}
+			if (!(request.flags & O_NONBLOCK)) {
+				int flags = fcntl(fd, F_GETFL);
+				if (flags != -1) {
+					fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+				}
+			}
+		}
+#else
+		/* Without Linux O_PATH + /proc/self/fd, at least never block: the
+		 * requested blocking behaviour is restored once the device has been
+		 * accepted. */
+		fd = open(path, (request.flags | O_CLOEXEC | O_NONBLOCK));
+		if (fd == -1) {
+			fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+			goto fail;
+		}
+		if (fstat(fd, &st) == -1) {
+			fprintf(stderr, "stat %s: %s\n", path, strerror(errno));
+			goto fail;
+		}
+		if (!S_ISCHR(st.st_mode) || !device_is_allowed(st.st_rdev)) {
+			fprintf(stderr, "requested fd is not a video or input device\n");
+			goto fail;
+		}
+		if (!(request.flags & O_NONBLOCK)) {
+			int flags = fcntl(fd, F_GETFL);
+			if (flags != -1) {
+				fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+			}
+		}
+#endif
+
+		if (device_is_input(st.st_rdev)) {
+			if (!active) {
+				goto fail;
+			}
+			if (num_input_fds == ARRAY_LENGTH(input_fds)) {
+#ifdef EVIOCGVERSION
+				int i, ver;
+
+				for (i = 0; i < num_input_fds; ) {
+					if (ioctl(input_fds[i], EVIOCGVERSION, &ver) < 0 &&
+					    errno == ENODEV) {
+						close(input_fds[i]);
+						input_fds[i] = input_fds[--num_input_fds];
+					} else {
+						++i;
+					}
+				}
+#endif
+				if (num_input_fds == ARRAY_LENGTH(input_fds)) {
+					fprintf(stderr, "too many input devices opened\n");
+					goto fail;
+				}
+			}
+#ifdef __FreeBSD__
+			/* this (EVIOCGRAB) is the only way to prevent the TTY from
+			 * receiving input from the neuswc session. */
+			if (ioctl(fd, EVIOCGRAB, (void *)1) == -1) {
+				fprintf(stderr, "EVIOCGRAB %s: %s\n", path, strerror(errno));
+				goto fail;
+			}
+#endif
+			input_fds[num_input_fds++] = fd;
+			retained_input = true;
+		} else if (device_is_drm(st.st_rdev)) {
+#ifdef ENABLE_DRM
+			if (num_drm_fds == ARRAY_LENGTH(drm_fds)) {
+				fprintf(stderr, "too many DRM devices opened\n");
+				goto fail;
+			}
+			drm_fds[num_drm_fds++] = fd;
+			retained_drm = true;
+#else
+			fprintf(stderr, "DRM device requested by non-DRM backend\n");
+			goto fail;
+#endif
+#ifdef ENABLE_FBDEV
+		} else if (device_is_fbdev(st.st_rdev)) {
+			if (!active) {
+				goto fail;
+			}
+#endif
+#ifdef ENABLE_WSDISPLAY
+		} else if (device_is_tty(st.st_rdev)) {
+			if (!active) {
+				goto fail;
+			}
+#endif
+		} else {
+			fprintf(stderr, "requested fd is not a video or input device\n");
+			goto fail;
+		}
+		break;
+	case SWC_LAUNCH_REQUEST_ACTIVATE_VT:
+		if (size != 0 || !active) {
+			goto fail;
+		}
+#if defined(VT_ACTIVATE) && !defined(__OpenBSD__)
+		if (ioctl(tty_fd, VT_ACTIVATE, request.vt) == -1) {
+			fprintf(stderr, "failed to activate VT %u: %s\n", request.vt,
+			        strerror(errno));
+			goto fail;
+		}
+#else
+		fprintf(stderr, "VT switching is not supported on this platform\n");
+		goto fail;
+#endif
+		break;
+	default:
+		fprintf(stderr, "unknown request %d\n", (int)request.type);
+		goto fail;
+	}
+
+	response.success = true;
+	goto done;
+
+fail:
+	response.success = false;
+	if (fd != -1) {
+		close(fd);
+	}
+	fd = -1;
+done: {
+	bool sent = send_fd(socket, fd, response_iov, 1) == (ssize_t)sizeof(response);
+	if (fd >= 0) {
+		bool retained = retained_input;
+#ifdef ENABLE_DRM
+		retained = retained || retained_drm;
+#endif
+		if (!sent) {
+			if (retained_input) {
+				--num_input_fds;
+			}
+#ifdef ENABLE_DRM
+			else if (retained_drm) {
+				--num_drm_fds;
+			}
+#endif
+			close(fd);
+		} else if (!retained) {
+			close(fd);
+		}
+	}
+	return sent;
+}
+}
+
+static void
+find_vt(char *vt, size_t size)
+{
+#if defined(__NetBSD__)
+	if (snprintf(vt, size, "/dev/ttyE1") >= size) {
+		die("VT number is too large");
+	}
+#elif defined(__OpenBSD__)
+	const char *tty;
+	tty = ttyname(STDIN_FILENO);
+	if (!tty || strncmp(tty, "/dev/ttyC", 9) != 0) {
+		die("must be run from wscons VT (/dev/ttyC*)");
+	}
+	if (snprintf(vt, size, "%s", tty) >= size) {
+		die("VT number is too large");
+	}
+#else
+	char *vtnr;
+	int tty0_fd, vt_num;
+
+	/* If we are running from an existing X or wayland session, always open a
+	 * new VT instead of using the current one. */
+	if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY") ||
+	    !(vtnr = getenv("XDG_VTNR"))) {
+#if defined(__FreeBSD__)
+		tty0_fd = open("/dev/ttyv0", O_RDWR | O_CLOEXEC);
+#else
+		tty0_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+#endif
+		if (tty0_fd == -1) {
+			die("open /dev/tty0:");
+		}
+		if (ioctl(tty0_fd, VT_OPENQRY, &vt_num) != 0) {
+			die("VT open query failed:");
+		}
+		close(tty0_fd);
+#if defined(__FreeBSD__)
+		if (snprintf(vt, size, "/dev/ttyv%d", vt_num - 1) >= size) {
+#else
+		if (snprintf(vt, size, "/dev/tty%d", vt_num) >= size) {
+#endif
+			die("VT number is too large");
+		}
+	} else {
+#if defined(__FreeBSD__)
+		int n = atoi(vtnr);
+		if (snprintf(vt, size, "/dev/ttyv%d", n - 1) >= size) {
+#else
+		if (snprintf(vt, size, "/dev/tty%s", vtnr) >= size) {
+#endif
+			die("XDG_VTNR is too long");
+		}
+	}
+#endif
+}
+
+static int
+open_tty(const char *tty_name)
+{
+	char *stdin_tty;
+	int fd;
+
+	/* Check if we are already running on the desired VT. Duplicate the
+	 * descriptor with FD_CLOEXEC rather than handing STDIN_FILENO out as
+	 * tty_fd; main() redirects STDIN_FILENO to /dev/null for the child. */
+	if ((stdin_tty = ttyname(STDIN_FILENO)) &&
+	    strcmp(tty_name, stdin_tty) == 0) {
+#ifdef F_DUPFD_CLOEXEC
+		fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 0);
+		if (fd < 0) {
+			die("fcntl F_DUPFD_CLOEXEC stdin:");
+		}
+#else
+		fd = dup(STDIN_FILENO);
+		if (fd < 0) {
+			die("dup stdin:");
+		}
+		if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+			die("fcntl FD_CLOEXEC stdin:");
+		}
+#endif
+		tty_is_stdin = true;
+	} else {
+		fd = open(tty_name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+		if (fd < 0) {
+			die("open %s:", tty_name);
+		}
+	}
+
+	/*
+	 * We are root here and the VT was named by whoever ran us. An idle VT
+	 * belongs to root; one somebody is logged in on belongs to them. Taking
+	 * over the latter would blank their screen and seize their keyboard, so
+	 * only our own and free ones are allowed.
+	 */
+	{
+		struct stat st;
+
+		if (fstat(fd, &st) < 0) {
+			die("stat %s:", tty_name);
+		}
+		if (st.st_uid != 0 && st.st_uid != getuid()) {
+			die("%s belongs to another user", tty_name);
+		}
+	}
+
+	return fd;
+}
+
+static void
+setup_tty(int fd)
+{
+	struct stat st;
+	int vt;
+#if !defined(__OpenBSD__) && !defined(__FreeBSD__)
+	struct vt_stat state;
+	struct vt_mode mode = {
+	    .mode = VT_PROCESS, .relsig = SIGUSR1, .acqsig = SIGUSR2};
+#endif
+
+	if (fstat(fd, &st) == -1) {
+		die("failed to stat TTY fd:");
+	}
+	vt = minor(st.st_rdev);
+
+	if (!device_is_tty(st.st_rdev)) {
+		die("not a valid VT");
+	}
+#ifdef __linux__
+	if (vt == 0) {
+		die("not a valid VT");
+	}
+#endif
+
+#if defined(__OpenBSD__)
+	/* OpenBSD wscons has no VT_GETSTATE */
+	original_vt_state.vt = vt;
+#elif defined(__FreeBSD__)
+	{
+		int vt_num;
+		if (ioctl(fd, VT_GETACTIVE, &vt_num) == -1) {
+			die("failed to get current VT state:");
+		}
+		original_vt_state.vt = vt_num;
+	}
+#else
+	if (ioctl(fd, VT_GETSTATE, &state) == -1) {
+		die("failed to get the current VT state:");
+	}
+	original_vt_state.vt = state.v_active;
+#endif
+
+#ifdef KDGETMODE
+	if (ioctl(fd, KDGKBMODE, &original_vt_state.kb_mode)) {
+		die("failed to get keyboard mode:");
+	}
+	if (ioctl(fd, KDGETMODE, &original_vt_state.console_mode)) {
+		die("failed to get console mode:");
+	}
+#else
+	original_vt_state.kb_mode = K_XLATE;
+	original_vt_state.console_mode = KD_TEXT;
+#endif
+
+#ifdef K_OFF
+	if (ioctl(fd, KDSKBMODE, K_OFF) == -1) {
+		die("failed to set keyboard mode to K_OFF:");
+	}
+#elif defined(__FreeBSD__)
+	if (ioctl(fd, KDSKBMODE, K_CODE) == -1) {
+		die("failed to set keyboard mode to K_CODE:");
+	}
+#endif
+#ifdef KDSETMODE
+	if (ioctl(fd, KDSETMODE, KD_GRAPHICS) == -1) {
+		perror("KDSETMODE KD_GRAPHICS");
+		goto error0;
+	}
+#endif
+
+#if !defined(__OpenBSD__) && !defined(__FreeBSD__)
+	if (ioctl(fd, VT_SETMODE, &mode) == -1) {
+		perror("failed to set VT mode");
+		goto error1;
+	}
+#endif
+
+#ifdef __OpenBSD__
+	/* OpenBSD wscons has no VT_PROCESS mode; just cont. on current ttyC* */
+	activate();
+#else
+	if (vt == original_vt_state.vt) {
+		activate();
+	} else if (!nflag) {
+		if (ioctl(fd, VT_ACTIVATE, vt) == -1) {
+			perror("failed to activate VT");
+			goto error2;
+		}
+
+		/* VT acquisition can deliver SIGUSR2 while this ioctl sleeps. Linux
+		 * returns EINTR here even with SA_RESTART; the switch has not failed. */
+		int ret;
+		do {
+			ret = ioctl(fd, VT_WAITACTIVE, vt);
+		} while (ret == -1 && errno == EINTR);
+		if (ret == -1) {
+			perror("failed to wait for VT to become active");
+			goto error2;
+		}
+	}
+#endif
+	original_vt_state.altered = true;
+
+	return;
+
+#ifndef __OpenBSD__
+error2:
+#ifndef __FreeBSD__
+	mode = (struct vt_mode){.mode = VT_AUTO};
+	ioctl(fd, VT_SETMODE, &mode);
+error1:
+#endif
+	ioctl(fd, KDSKBMODE, original_vt_state.kb_mode);
+#endif
+error0:
+#ifdef KDSETMODE
+	ioctl(fd, KDSETMODE, original_vt_state.console_mode);
+#endif
+	exit(EXIT_FAILURE);
+}
+
+static void
+run(int fd, pid_t compositor)
+{
+	struct pollfd fds[] = {
+	    {.fd = fd, .events = POLLIN},
+	    {.fd = sigfd[0], .events = POLLIN},
+	};
+	int status;
+	pid_t child;
+	char sig;
+
+	for (;;) {
+		if (poll(fds, ARRAY_LENGTH(fds), -1) < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			die("poll:");
+		}
+		if (fds[0].revents) {
+			if (!(fds[0].revents & POLLIN) || !handle_socket_data(fd)) {
+				/* Wait for SIGCHLD without repeatedly polling a dead socket. */
+				close(fd);
+				fds[0].fd = -1;
+				stop_devices(false, true);
+				kill(compositor, SIGTERM);
+			}
+		}
+		if (fds[1].revents) {
+			if (read(sigfd[0], &sig, 1) <= 0) {
+				continue;
+			}
+			switch (sig) {
+			case SIGCHLD:
+				/* A stopped/continued child is not an exited compositor. */
+				do {
+					child = waitpid(-1, &status, WNOHANG);
+				} while (child < 0 && errno == EINTR);
+				if (child <= 0)
+					break;
+				if (child == compositor_pid) {
+					compositor_pid = -1;
+				}
+				cleanup();
+				exit(WIFEXITED(status) ? WEXITSTATUS(status)
+				                       : 128 + WTERMSIG(status));
+			case SIGUSR1:
+				deactivate();
+#if defined(VT_RELDISP) && !defined(__OpenBSD__)
+				ioctl(tty_fd, VT_RELDISP, 1);
+#endif
+				break;
+			case SIGUSR2:
+#if defined(VT_RELDISP) && defined(VT_ACKACQ) && !defined(__OpenBSD__)
+				ioctl(tty_fd, VT_RELDISP, VT_ACKACQ);
+#endif
+				activate();
+				break;
+			}
+		}
+	}
+}
+
+int
+main(int argc, char *argv[])
+{
+	extern char **environ;
+	int option;
+	char *vt = NULL, buf[64];
+	struct sigaction action = {
+	    .sa_handler = handle_signal,
+	    .sa_flags = SA_RESTART,
+	};
+	sigset_t set;
+	pid_t pid;
+	posix_spawnattr_t attr;
+	posix_spawn_file_actions_t fa, *fap = NULL;
+
+	while ((option = getopt(argc, argv, "nt:")) != -1) {
+		switch (option) {
+		case 'n':
+			nflag = true;
+			break;
+		case 't':
+			vt = optarg;
+			break;
+		default:
+			usage(argv[0]);
+		}
+	}
+
+	if (argc - optind < 1) {
+		usage(argv[0]);
+	}
+
+	if (socketpair(AF_LOCAL,
+#ifdef __linux__
+	               SOCK_SEQPACKET,
+#else
+	               SOCK_STREAM,
+#endif
+	               0, sock) == -1) {
+		die("socketpair:");
+	}
+	if (fcntl(sock[0], F_SETFD, FD_CLOEXEC) == -1) {
+		die("failed set CLOEXEC on socket:");
+	}
+
+	if (pipe2(sigfd, O_CLOEXEC) == -1) {
+		die("pipe:");
+	}
+	if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+		die("signal SIGPIPE:");
+	}
+	if (sigaction(SIGCHLD, &action, NULL) == -1) {
+		die("sigaction SIGCHLD:");
+	}
+	if (sigaction(SIGUSR1, &action, NULL) == -1) {
+		die("sigaction SIGUSR1:");
+	}
+	if (sigaction(SIGUSR2, &action, NULL) == -1) {
+		die("sigaction SIGUSR2:");
+	}
+
+	sigfillset(&set);
+	sigdelset(&set, SIGCHLD);
+	sigdelset(&set, SIGUSR1);
+	sigdelset(&set, SIGUSR2);
+	sigprocmask(SIG_SETMASK, &set, NULL);
+
+	if (!vt) {
+		find_vt(buf, sizeof(buf));
+		vt = buf;
+	}
+
+	fprintf(stderr, "running on %s\n", vt);
+	tty_fd = open_tty(vt);
+	setup_tty(tty_fd);
+	if (setenv(SWC_LAUNCH_TTY_ENV, vt, 1) == -1) {
+		die("setenv %s:", SWC_LAUNCH_TTY_ENV);
+	}
+
+	{
+		char sock_buf[16];
+		snprintf(sock_buf, sizeof(sock_buf), "%d", sock[1]);
+		if (setenv(SWC_LAUNCH_SOCKET_ENV, sock_buf, 1) == -1) {
+			die("setenv %s:", SWC_LAUNCH_SOCKET_ENV);
+		}
+	}
+
+	/* make sure XDG_RUNTIME_DIR is set */
+	if (!getenv("XDG_RUNTIME_DIR")) {
+		uid_t uid = getuid();
+		struct stat st;
+
+		snprintf(buf, sizeof(buf), "/tmp/XDG_RUNTIME_DIR_%d", uid);
+		if (mkdir(buf, 0700) == 0) {
+			/* Created as root, so hand it to the user who will use it. */
+			if (chown(buf, uid, getgid()) == -1) {
+				die("chown %s:", buf);
+			}
+		} else if (errno != EEXIST) {
+			die("mkdir %s:", buf);
+		} else {
+			/*
+			 * /tmp is shared and the name is predictable, so an existing
+			 * path is not necessarily ours. Anyone else's would become the
+			 * directory this session puts its Wayland socket in.
+			 */
+			if (lstat(buf, &st) == -1) {
+				die("stat %s:", buf);
+			}
+			if (!S_ISDIR(st.st_mode) || st.st_uid != uid ||
+			    (st.st_mode & 0077)) {
+				die("%s is not a private directory belonging to uid %d", buf,
+				    (int)uid);
+			}
+		}
+		setenv("XDG_RUNTIME_DIR", buf, 1);
+		fprintf(stderr, "set XDG_RUNTIME_DIR=%s\n", buf);
+	}
+
+	if ((errno = posix_spawnattr_init(&attr))) {
+		die("posix_spawnattr_init:");
+	}
+	if ((errno = posix_spawnattr_setflags(&attr, POSIX_SPAWN_RESETIDS |
+	                                                 POSIX_SPAWN_SETSIGDEF |
+	                                                 POSIX_SPAWN_SETSIGMASK))) {
+		die("posix_spawnattr_setflags:");
+	}
+	sigemptyset(&set);
+	if ((errno = posix_spawnattr_setsigmask(&attr, &set))) {
+		die("posix_spawnattr_setsigmask:");
+	}
+	/* The handlers installed above stay in place until the child execs; a
+	 * signal arriving in that window would run ours in the child. */
+	sigemptyset(&set);
+	sigaddset(&set, SIGCHLD);
+	sigaddset(&set, SIGUSR1);
+	sigaddset(&set, SIGUSR2);
+	sigaddset(&set, SIGPIPE);
+	if ((errno = posix_spawnattr_setsigdefault(&attr, &set))) {
+		die("posix_spawnattr_setsigdefault:");
+	}
+	if (tty_is_stdin) {
+		if ((errno = posix_spawn_file_actions_init(&fa))) {
+			die("posix_spawn_file_actions_init:");
+		}
+		if ((errno = posix_spawn_file_actions_addopen(
+		         &fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0))) {
+			die("posix_spawn_file_actions_addopen:");
+		}
+		fap = &fa;
+	}
+	if ((errno = posix_spawnp(&pid, argv[optind], fap, &attr, argv + optind,
+	                          environ))) {
+		die("posix_spawnp %s:", argv[optind]);
+	}
+	compositor_pid = pid;
+	if (fap) {
+		posix_spawn_file_actions_destroy(&fa);
+	}
+	posix_spawnattr_destroy(&attr);
+
+	close(sock[1]);
+	run(sock[0], pid);
+
+	return EXIT_SUCCESS;
+}

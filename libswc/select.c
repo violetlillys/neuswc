@@ -1,0 +1,144 @@
+#include <wayland-server.h>
+
+#include "select.h"
+#include "swc_select-server-protocol.h"
+
+#include "internal.h"
+#include "compositor.h"
+#include "pointer.h"
+#include "seat.h"
+#include "util.h"
+
+static struct wl_list select_resources;
+static struct wl_resource *select_owner;
+static int32_t start_x, start_y;
+static struct pointer_handler select_pointer_handler;
+
+/* STATE_NONE means the handler is not in the pointer's handler list. */
+enum select_state { STATE_NONE, STATE_WAIT, STATE_DRAG };
+static enum select_state select_state;
+
+static bool
+handle_motion(struct pointer_handler *h, uint32_t time, wl_fixed_t fx,
+              wl_fixed_t fy)
+{
+	int32_t x = wl_fixed_to_int(fx);
+	int32_t y = wl_fixed_to_int(fy);
+
+	if (select_state != STATE_DRAG) {
+		return false;
+	}
+
+	/* TODO: customizable color, maybeee, idk idc */
+	swc_overlay_set_box(start_x, start_y, x, y, 0xffffffff, 2);
+
+	if (select_owner) {
+		swc_select_send_update(select_owner, start_x, start_y, x, y);
+	}
+
+	return true;
+}
+
+static bool
+handle_button(struct pointer_handler *h, uint32_t time, struct button *button,
+              uint32_t state)
+{
+	int32_t x = wl_fixed_to_int(swc.seat->pointer->x);
+	int32_t y = wl_fixed_to_int(swc.seat->pointer->y);
+
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED &&
+	    select_state == STATE_WAIT) {
+		start_x = x;
+		start_y = y;
+		select_state = STATE_DRAG;
+		return true;
+	}
+
+	if (state == WL_POINTER_BUTTON_STATE_RELEASED &&
+	    select_state == STATE_DRAG) {
+		struct wl_resource *owner = select_owner;
+
+		select_owner = NULL;
+		swc_overlay_clear();
+		wl_list_remove(&select_pointer_handler.link);
+		select_state = STATE_NONE;
+		swc_set_cursor(SWC_CURSOR_DEFAULT);
+
+		if (owner) {
+			swc_select_send_done(owner, start_x, start_y, x, y);
+		}
+
+		return true;
+	}
+
+	return false;
+}
+
+static void
+handle_grab(struct wl_client *client, struct wl_resource *resource)
+{
+	(void)client;
+	if (!swc.seat || !swc.seat->pointer) {
+		return;
+	}
+	if (select_state != STATE_NONE) {
+		/* Already grabbed: the handler node is in the list once and must
+		 * not be inserted again. */
+		return;
+	}
+	select_owner = resource;
+	select_state = STATE_WAIT;
+	select_pointer_handler.motion = handle_motion;
+	select_pointer_handler.button = handle_button;
+	wl_list_insert(&swc.seat->pointer->handlers, &select_pointer_handler.link);
+	swc_set_cursor(SWC_CURSOR_CROSS);
+}
+
+/* A client that goes away mid-grab would otherwise leave the handler in the
+ * pointer's list for good, and the grab state with it. */
+static void
+select_resource_destroy(struct wl_resource *resource)
+{
+	remove_resource(resource);
+	if (resource != select_owner) {
+		return;
+	}
+	select_owner = NULL;
+	if (select_state == STATE_NONE) {
+		return;
+	}
+	swc_overlay_clear();
+	wl_list_remove(&select_pointer_handler.link);
+	select_state = STATE_NONE;
+	swc_set_cursor(SWC_CURSOR_DEFAULT);
+}
+
+static const struct swc_select_interface select_impl = {
+    .grab = handle_grab,
+};
+
+static void
+bind_select(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+	struct wl_resource *resource;
+
+	resource = wl_resource_create(client, &swc_select_interface, 1, id);
+	if (!resource) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+
+	wl_resource_set_implementation(resource, &select_impl, NULL,
+	                               select_resource_destroy);
+	wl_list_insert(&select_resources, wl_resource_get_link(resource));
+}
+
+struct wl_global *
+select_manager_create(struct wl_display *display)
+{
+	wl_list_init(&select_resources);
+	select_pointer_handler.motion = handle_motion;
+	select_pointer_handler.button = handle_button;
+	return wl_global_create(display, &swc_select_interface, 1, NULL,
+	                        &bind_select);
+}
